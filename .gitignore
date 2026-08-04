@@ -1,0 +1,10 @@
+*.ckpt
+*.ckpt
+*.ilp
+segmentation/run_cellpose.sh
+segmentation/data/
+segmentation/out/
+.DS_Store
+*.pyc
+__pycache__/
+*.pth
