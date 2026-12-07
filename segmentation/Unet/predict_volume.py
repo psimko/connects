@@ -120,8 +120,13 @@ def normalize(arr):
     return (arr - m) / (s + 1e-8)
 
 
-def predict_chunk(model, chunk, patch_size, threshold, device):
-    """Run sliding-window 3-D UNet on one chunk; return float32 segmentation array."""
+def predict_chunk(model, chunk, patch_size, threshold, device, norm="none", axes="zxy"):
+    """Run sliding-window 3-D UNet on one chunk; return float32 segmentation array.
+
+    norm "none" feeds raw intensities and axes "zxy" feeds each (Z, Y, X) patch as
+    (Z, X, Y): how main.py trains (no normalisation; ToTensor + train.py's permute).
+    norm "zscore", axes "zyx" is the HOLiS pipeline's way, for its models.
+    """
     vol_size = chunk.shape
     pad = [
         (patch_size[d] - ((vol_size[d] - patch_size[d]) % patch_size[d])) % patch_size[d]
@@ -134,11 +139,16 @@ def predict_chunk(model, chunk, patch_size, threshold, device):
         for j in range(0, padded.shape[1], patch_size[1]):
             for k in range(0, padded.shape[2], patch_size[2]):
                 patch = padded[i:i+patch_size[0], j:j+patch_size[1], k:k+patch_size[2]]
-                patch = normalize(patch)
-                t = torch.from_numpy(patch).unsqueeze(0).unsqueeze(0).to(device, dtype=torch.float32)
+                if norm == "zscore":
+                    patch = normalize(patch)
+                if axes == "zxy":
+                    patch = patch.transpose(0, 2, 1)
+                t = torch.from_numpy(np.ascontiguousarray(patch)).unsqueeze(0).unsqueeze(0).to(device, dtype=torch.float32)
                 with torch.no_grad():
                     pred = (torch.sigmoid(model(t)) > threshold).float()
                     pred = pred.squeeze().cpu().numpy()
+                    if axes == "zxy":
+                        pred = pred.transpose(0, 2, 1)
                     pred = np.interp(pred, (pred.min(), pred.max()), (0, 255))
                     if np.all(pred > 0):
                         pred = np.zeros_like(pred)
@@ -166,6 +176,12 @@ def main():
                         help='UNet patch size in voxels per side (default: 128)')
     parser.add_argument('--threshold',  type=float, default=0.5,
                         help='Sigmoid threshold for binarisation (default: 0.5)')
+    parser.add_argument('--norm', default='none', choices=['none', 'zscore'],
+                        help='none = raw intensities, as main.py trains (default); zscore = per patch '
+                             '(HOLiS pipeline models)')
+    parser.add_argument('--axes', default='zxy', choices=['zxy', 'zyx'],
+                        help='order each patch is fed in: zxy = as main.py/train.py train (default); '
+                             'zyx = HOLiS pipeline models')
     parser.add_argument('--voxel-size', type=float, nargs=3, metavar=('Z', 'Y', 'X'),
                         default=None,
                         help='Voxel size of the input volume in µm (Z Y X). '
@@ -230,7 +246,7 @@ def main():
         chunk = vol[sz, sy, sx]
         print(f'  Chunk {ci+1}/{n_chunks}  shape={chunk.shape}  origin=({oz},{oy},{ox})')
 
-        seg = predict_chunk(model, chunk, patch_size, args.threshold, device)
+        seg = predict_chunk(model, chunk, patch_size, args.threshold, device, args.norm, args.axes)
         seg_bin = (seg > 0).astype(np.uint8) * 255
         mask[sz, sy, sx] = np.maximum(mask[sz, sy, sx], seg_bin)
 

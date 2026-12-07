@@ -11,8 +11,11 @@ whether "no nuclei" comes from an empty piece of the volume or from the model.
     python probe_chunks.py --model model.pth --input vol.tif --n 20 --save-dir ./probe
 
 Only the planes of each chunk are read, so the volume is never loaded whole.
-Prediction is done as in predict_volume.py (128^3 patches, per-patch z-score,
-sigmoid > threshold, linear_ramp padding). Chunks that are all zero (padding
+Prediction is done as in predict_volume.py (128^3 patches, sigmoid > threshold,
+linear_ramp padding). By default the input is prepared as main.py trained the
+model: raw intensities (no normalisation) and the patch fed in (Z, X, Y) order
+(ToTensor moves the file's last axis first, then train.py's permute(0,1,3,2,4)).
+--norm zscore / --axes zyx give the HOLiS pipeline's way, for its models. Chunks that are all zero (padding
 outside the tissue) are skipped and redrawn. Also reports the max sigmoid
 probability, so a chunk with no detections shows how close the model came.
 """
@@ -35,11 +38,15 @@ p.add_argument("--size", type=int, nargs=3, default=(128, 256, 256), metavar=("Z
 p.add_argument("--patch-size", type=int, default=128)
 p.add_argument("--threshold", type=float, default=0.5)
 p.add_argument("--seed", type=int, default=0)
+p.add_argument("--norm", default="none", choices=["none", "zscore"],
+               help="none = raw intensities, as main.py trains (default); zscore = per patch")
+p.add_argument("--axes", default="zxy", choices=["zxy", "zyx"],
+               help="order the patch is fed in: zxy = as main.py/train.py train (default)")
 p.add_argument("--save-dir", default=None, help="save each chunk with detections, and its mask, here")
 a = p.parse_args()
 
 
-def predict(model, chunk, ps, thr, device):
+def predict(model, chunk, ps, thr, device, norm="none", axes="zxy"):
     """Sliding window as predict_volume.predict_chunk; returns (binary mask, prob max)."""
     pad = [(ps - ((s - ps) % ps)) % ps for s in chunk.shape]
     padded = np.pad(chunk, [(0, q) for q in pad], mode="linear_ramp")
@@ -48,10 +55,16 @@ def predict(model, chunk, ps, thr, device):
     for i in range(0, padded.shape[0], ps):
         for j in range(0, padded.shape[1], ps):
             for k in range(0, padded.shape[2], ps):
-                patch = normalize(padded[i:i + ps, j:j + ps, k:k + ps])
-                t = torch.from_numpy(patch)[None, None].to(device, dtype=torch.float32)
+                patch = padded[i:i + ps, j:j + ps, k:k + ps]
+                if norm == "zscore":
+                    patch = normalize(patch)
+                if axes == "zxy":
+                    patch = patch.transpose(0, 2, 1)
+                t = torch.from_numpy(np.ascontiguousarray(patch))[None, None].to(device, dtype=torch.float32)
                 with torch.no_grad():
                     prob = torch.sigmoid(model(t)).squeeze().cpu().numpy()
+                if axes == "zxy":
+                    prob = prob.transpose(0, 2, 1)
                 pmax = max(pmax, float(prob.max()))
                 m = prob > thr
                 if m.all():  # predict_volume.py drops patches that come out all foreground
@@ -74,7 +87,8 @@ if len(shape) != 3:
 pages = list(series.pages)
 mm = None if len(pages) == shape[0] else tifffile.memmap(src, mode="r")
 size = [min(s, n) for s, n in zip(a.size, shape)]
-print(f"{src.name} {shape} {series.dtype}, device {device}, chunk {tuple(size)}, threshold {a.threshold}")
+print(f"{src.name} {shape} {series.dtype}, device {device}, chunk {tuple(size)}, threshold {a.threshold}, "
+      f"norm {a.norm}, axes {a.axes}")
 
 
 def read(z0, y0, x0):
@@ -97,7 +111,7 @@ while done < a.n and tries < 50 * a.n:
     if not chunk.any():
         continue
     done += 1
-    mask, pmax = predict(model, chunk, a.patch_size, a.threshold, device)
+    mask, pmax = predict(model, chunk, a.patch_size, a.threshold, device, a.norm, a.axes)
     n_obj = int(measure.label(mask).max())
     hits += n_obj > 0
     print(f"{done:>2} {z0:>5} {y0:>5} {x0:>5} {chunk.min():>7.0f} {chunk.mean():>8.1f} "
