@@ -5,8 +5,10 @@ whose intensities were saved in 0-1 (or 0-255 rescaled) range so it opens dark.
     python scale_tif.py /home/psimko/Documents/Connects/data/CALB2_region1.tif
     python scale_tif.py in.tif out.tif --factor 255 --dtype uint16
 
-Output defaults to <in>_x<factor>.tif. The product is computed in float32 and
-clipped to the output dtype's range (a warning says how many voxels clipped).
+Output defaults to <in>_x<factor>.tif. Works one z-plane at a time, so memory
+stays at a few planes even for volumes larger than RAM. Each plane is computed
+in float32 and clipped to the output dtype's range (a warning says how many
+voxels clipped).
 """
 import argparse
 from pathlib import Path
@@ -23,18 +25,40 @@ a = p.parse_args()
 
 src = Path(a.src)
 dst = Path(a.dst or src.with_name(f"{src.stem}_x{a.factor:g}{src.suffix}"))
-vol = tifffile.imread(src)
-print(f"{src.name}: {vol.shape} {vol.dtype} min {vol.min()} max {vol.max()}")
-
-out = vol.astype(np.float32) * a.factor
 dt = np.dtype(a.dtype)
-if dt.kind in "ui":
-    lo, hi = np.iinfo(dt).min, np.iinfo(dt).max
-    n = int(np.count_nonzero((out < lo) | (out > hi)))
-    if n:
-        print(f"warning: {n} voxels outside {dt} range [{lo}, {hi}], clipped")
-    out = np.clip(np.rint(out), lo, hi)
-out = out.astype(dt)
+lo, hi = (np.iinfo(dt).min, np.iinfo(dt).max) if dt.kind in "ui" else (None, None)
 
-tifffile.imwrite(dst, out, bigtiff=out.nbytes > 2**31)
-print(f"-> {dst}: {out.dtype} min {out.min()} max {out.max()}")
+with tifffile.TiffFile(src) as tif:
+    series = tif.series[0]
+    shape = series.shape
+    pages = list(series.pages)
+    if len(pages) == shape[0]:
+        get = lambda i: pages[i].asarray()
+    else:  # one page holding the whole volume: read it via a memory map
+        mm = tifffile.memmap(src, mode="r")
+        get = lambda i: mm[i]
+    print(f"{src.name}: {shape} {series.dtype}, {shape[0]} planes")
+
+    stats = dict(clipped=0, imin=np.inf, imax=-np.inf, omin=np.inf, omax=-np.inf)
+
+    def planes():
+        for i in range(shape[0]):
+            v = get(i)
+            stats["imin"], stats["imax"] = min(stats["imin"], v.min()), max(stats["imax"], v.max())
+            out = v.astype(np.float32) * a.factor
+            if lo is not None:
+                stats["clipped"] += int(np.count_nonzero((out < lo) | (out > hi)))
+                out = np.clip(np.rint(out), lo, hi)
+            out = out.astype(dt)
+            stats["omin"], stats["omax"] = min(stats["omin"], out.min()), max(stats["omax"], out.max())
+            if i % 20 == 0:
+                print(f"  plane {i}/{shape[0]}", flush=True)
+            yield out
+
+    nbytes = int(np.prod(shape)) * dt.itemsize
+    tifffile.imwrite(dst, planes(), shape=shape, dtype=dt, bigtiff=nbytes > 2**31)
+
+if stats["clipped"]:
+    print(f"warning: {stats['clipped']} voxels outside {dt} range [{lo}, {hi}], clipped")
+print(f"input min {stats['imin']} max {stats['imax']}")
+print(f"-> {dst}: {dt} min {stats['omin']} max {stats['omax']}")
